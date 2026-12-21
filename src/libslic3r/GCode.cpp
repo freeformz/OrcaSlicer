@@ -1504,6 +1504,13 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
             // We have informed the m_writer about the current extruder_id, we can ignore the generated G-code.
         }
 
+        // A firmware tool change may leave Z at the docking height, even with no custom G-code.
+        const bool force_restore_layer_z = !gcodegen.m_print->is_BBL_printer() && !toolchange_command.empty();
+        if (force_restore_layer_z) {
+            gcodegen.writer().set_current_position_clear(false);
+            need_travel_after_change_filament_gcode = true;
+        }
+
         // The change G-code may move the carriage even when the incoming
         // filament uses the same physical nozzle (the common AMS case).
         // Synchronize before planning the tower-entry travel so exclusion
@@ -1561,6 +1568,10 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
                 gcodegen.set_last_pos(start_wipe_pos);
             }
         }
+
+        // Restore the tower's Z at the destination, even when the writer thinks it is already there.
+        if (force_restore_layer_z)
+            wipe_next_start_point_str += gcodegen.writer().travel_to_z(z, "Force restore layer Z", true);
 
         // do unretract after setting current extruder_id
         // BBS pattern: the wipe tower shifts the toolchange start position outward for the
@@ -1625,7 +1636,7 @@ static std::vector<Vec2d> get_path_of_change_filament(const Print& print)
         // Orca: the custom change_filament_gcode lifts to the object layer height and the unretract
         // de-hops back to it, so every tower extrusion emitted after it (purge moves, and the wall
         // when it prints after the toolchange) would float above the compacted tower. Descend first.
-        if (compacted_below_object) {
+        if (compacted_below_object && !force_restore_layer_z) {
             std::string z_descend = gcodegen.writer().travel_to_z(z, "Descend to compacted wipe tower z (no sparse layers)");
             check_add_eol(z_descend);
             start_filament_gcode_str += z_descend;

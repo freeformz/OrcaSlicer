@@ -332,6 +332,72 @@ TEST_CASE("A Type1 tower wipes the same way after a toolchange on every plate", 
     }
 }
 
+TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regression]")
+{
+    const bool custom_change = GENERATE(false, true);
+    const std::string tower_type = GENERATE("type1", "type2", "none");
+    const bool z_hop = GENERATE(false, true);
+    CAPTURE(custom_change, tower_type, z_hop);
+    DynamicPrintConfig config = wipe_tower_toolchange_config("klipper");
+    config.set_num_extruders(2);
+    config.set_deserialize_strict({
+        { "wipe_tower_type",                tower_type == "none" ? "type1" : tower_type },
+        { "enable_prime_tower",             tower_type != "none" },
+        { "wipe_tower_no_sparse_layers",    false },
+        { "single_extruder_multi_material", false },
+        { "nozzle_diameter",                "0.4,0.4" },
+        { "printer_extruder_id",            "1,2" },
+        { "printer_extruder_variant",       "Direct Drive Standard,Direct Drive Standard" },
+        { "extruder_printable_height",      "0,0" },
+        { "filament_map_mode",              "Manual" },
+        { "filament_map",                   "1,2" },
+        { "z_hop",                          z_hop ? "0.4,0.4" : "0,0" },
+        { "change_filament_gcode",          custom_change ? "T{next_extruder}\n" : "" } });
+    size_flush_to_nozzles(config);
+
+    const std::string gcode = slice_with_prime_tower(config);
+    size_t changes = 0;
+    bool after_tool = false, restored = false, printing_started = false;
+    bool restored_x = false, restored_y = false;
+    double layer_z = 0.;
+    GCodeReader reader;
+    reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        const std::string_view raw = line.raw();
+        if (raw.rfind(";Z:", 0) == 0)
+            layer_z = std::stod(std::string(raw.substr(3)));
+        if (line.cmd_is("T0") || line.cmd_is("T1")) {
+            if (!printing_started)
+                return;
+            CHECK_FALSE(after_tool);
+            after_tool = true;
+            restored_x = restored_y = restored = false;
+        } else if (line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) {
+            if (!after_tool) {
+                if (line.has_e() && line.dist_E(self) > EPSILON && (line.has_x() || line.has_y()))
+                    printing_started = true;
+                return;
+            }
+            if (line.has_e() && line.dist_E(self) > EPSILON) {
+                CAPTURE(layer_z, raw);
+                CHECK(restored_x);
+                CHECK(restored_y);
+                CHECK(restored);
+                ++changes;
+                after_tool = false;
+            } else {
+                // Restore XY at the travel height before lowering to the printing height.
+                if (line.has_z())
+                    restored = restored_x && restored_y && !line.has_x() && !line.has_y()
+                        && std::abs(line.z() - layer_z) < 0.001;
+                restored_x = restored_x || line.has_x();
+                restored_y = restored_y || line.has_y();
+            }
+        }
+    });
+    CHECK_FALSE(after_tool);
+    CHECK(changes > 1);
+}
+
 TEST_CASE("The wipe tower's toolchange planner flush follows the gcode flavor", "[WipeTower]")
 {
     SECTION("klipper") {
