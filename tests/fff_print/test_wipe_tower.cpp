@@ -332,17 +332,11 @@ TEST_CASE("A Type1 tower wipes the same way after a toolchange on every plate", 
     }
 }
 
-TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regression]")
+static DynamicPrintConfig two_toolhead_config(const std::string &gcode_flavor)
 {
-    const bool custom_change = GENERATE(false, true);
-    const std::string tower_type = GENERATE("type1", "type2", "none");
-    const bool z_hop = GENERATE(false, true);
-    CAPTURE(custom_change, tower_type, z_hop);
-    DynamicPrintConfig config = wipe_tower_toolchange_config("klipper");
+    DynamicPrintConfig config = wipe_tower_toolchange_config(gcode_flavor);
     config.set_num_extruders(2);
     config.set_deserialize_strict({
-        { "wipe_tower_type",                tower_type == "none" ? "type1" : tower_type },
-        { "enable_prime_tower",             tower_type != "none" },
         { "wipe_tower_no_sparse_layers",    false },
         { "single_extruder_multi_material", false },
         { "nozzle_diameter",                "0.4,0.4" },
@@ -350,25 +344,45 @@ TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regr
         { "printer_extruder_variant",       "Direct Drive Standard,Direct Drive Standard" },
         { "extruder_printable_height",      "0,0" },
         { "filament_map_mode",              "Manual" },
-        { "filament_map",                   "1,2" },
-        { "z_hop",                          z_hop ? "0.4,0.4" : "0,0" },
-        { "change_filament_gcode",          custom_change ? "T{next_extruder}\n" : "" } });
+        { "filament_map",                   "1,2" } });
     size_flush_to_nozzles(config);
+    return config;
+}
 
-    const std::string gcode = slice_with_prime_tower(config);
+// The XL case also checks that the restore looks redundant to the cooling buffer: same Z and same feedrate.
+static void check_xyz_restored_after_tool_changes(const std::string &gcode, double xl_feedrate = 0.)
+{
     size_t changes = 0;
     bool after_tool = false, restored = false, printing_started = false;
-    bool restored_x = false, restored_y = false;
+    bool restored_x = false, restored_y = false, parked = false;
     double layer_z = 0.;
     GCodeReader reader;
     reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
         const std::string_view raw = line.raw();
         if (raw.rfind(";Z:", 0) == 0)
             layer_z = std::stod(std::string(raw.substr(3)));
-        if (line.cmd_is("T0") || line.cmd_is("T1")) {
+        const auto check_xl_params = [&line](float lift) {
+            float value = 0.f;
+            REQUIRE(line.has_value('S', value));
+            CHECK_THAT(value, Catch::Matchers::WithinAbs(1., 1e-3));
+            REQUIRE(line.has_value('L', value));
+            CHECK_THAT(value, Catch::Matchers::WithinAbs(lift, 1e-3));
+            REQUIRE(line.has_value('D', value));
+            CHECK_THAT(value, Catch::Matchers::WithinAbs(0., 1e-3));
+        };
+        if (xl_feedrate > 0. && printing_started && line.cmd_is("P0")) {
+            check_xl_params(2.f);
+            parked = true;
+        } else if (line.cmd_is("T0") || line.cmd_is("T1")) {
             if (!printing_started)
                 return;
             CHECK_FALSE(after_tool);
+            if (xl_feedrate > 0.) {
+                CAPTURE(raw);
+                CHECK(parked);
+                check_xl_params(0.f);
+            }
+            parked     = false;
             after_tool = true;
             restored_x = restored_y = restored = false;
         } else if (line.cmd_is("G0") || line.cmd_is("G1") || line.cmd_is("G2") || line.cmd_is("G3")) {
@@ -386,9 +400,15 @@ TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regr
                 after_tool = false;
             } else {
                 // Restore XY at the travel height before lowering to the printing height.
-                if (line.has_z())
+                if (line.has_z()) {
                     restored = restored_x && restored_y && !line.has_x() && !line.has_y()
                         && std::abs(line.z() - layer_z) < 0.001;
+                    if (restored && xl_feedrate > 0.) {
+                        CHECK_THAT(line.dist_Z(self), Catch::Matchers::WithinAbs(0., 1e-3));
+                        CHECK_THAT(self.f(), Catch::Matchers::WithinAbs(xl_feedrate, 1e-3));
+                        CHECK_THAT(line.new_F(self), Catch::Matchers::WithinAbs(xl_feedrate, 1e-3));
+                    }
+                }
                 restored_x = restored_x || line.has_x();
                 restored_y = restored_y || line.has_y();
             }
@@ -396,6 +416,38 @@ TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regr
     });
     CHECK_FALSE(after_tool);
     CHECK(changes > 1);
+}
+
+TEST_CASE("Firmware tool changes restore XYZ before printing", "[WipeTower][Regression]")
+{
+    const bool custom_change = GENERATE(false, true);
+    const std::string tower_type = GENERATE("type1", "type2", "none");
+    const bool z_hop = GENERATE(false, true);
+    CAPTURE(custom_change, tower_type, z_hop);
+    DynamicPrintConfig config = two_toolhead_config("klipper");
+    config.set_deserialize_strict({
+        { "wipe_tower_type",                tower_type == "none" ? "type1" : tower_type },
+        { "enable_prime_tower",             tower_type != "none" },
+        { "z_hop",                          z_hop ? "0.4,0.4" : "0,0" },
+        { "change_filament_gcode",          custom_change ? "T{next_extruder}\n" : "" } });
+
+    check_xyz_restored_after_tool_changes(slice_with_prime_tower(config));
+}
+
+// The XL firmware lifts the tool during parking. D0 leaves it raised even though the G-code shows no Z change.
+TEST_CASE("A Type 2 tower restores Z after an XL tool change at unchanged feedrate", "[WipeTower][Regression]")
+{
+    const int travel_speed = 400;
+    DynamicPrintConfig config = two_toolhead_config("marlin2");
+    config.set_deserialize_strict({
+        { "wipe_tower_type",            "type2" },
+        { "z_hop",                      "0,0" }, // a hop would make the restore a move down
+        { "travel_speed",               travel_speed },
+        { "initial_layer_travel_speed", "100%" },
+        { "travel_speed_z",             "0" },
+        { "change_filament_gcode",      "P0 S1 L2 D0\nT{next_extruder} S1 L0 D0\n" } });
+
+    check_xyz_restored_after_tool_changes(slice_with_prime_tower(config), travel_speed * MM_PER_MIN);
 }
 
 TEST_CASE("The wipe tower's toolchange planner flush follows the gcode flavor", "[WipeTower]")
